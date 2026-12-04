@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: trustvault-api
+    runtime: node
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: npm install && npm run build --workspace=server
+    startCommand: npm run db:migrate --workspace=server && npm run start --workspace=server
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CLIENT_URL
+        sync: false
+      - key: STORAGE_PROVIDER
+        value: local
+      - key: STORAGE_BUCKET
+        sync: false
+      - key: STORAGE_ACCESS_KEY
+        sync: false
+      - key: STORAGE_SECRET_KEY
+        sync: false
+      - key: STORAGE_REGION
+        value: us-east-1
+      - key: STORAGE_ENDPOINT
+        sync: false
+      - key: MAX_FILE_SIZE
+        value: 10485760
