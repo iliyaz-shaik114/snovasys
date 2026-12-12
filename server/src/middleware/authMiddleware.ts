@@ -28,21 +28,33 @@ declare global {
   }
 }
 
-export function getSessionCookieOptions() {
+export function getSessionCookieOptions(req?: Request) {
+  const isHttps =
+    env.isProduction ||
+    env.CLIENT_URL.startsWith('https://') ||
+    Boolean(req?.secure) ||
+    req?.headers['x-forwarded-proto'] === 'https';
+
   return {
     httpOnly: true,
-    secure: env.isProduction,
-    sameSite: (env.isProduction ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
     path: '/',
     maxAge: env.SESSION_TTL_HOURS * 60 * 60 * 1000,
   };
 }
 
-export function getClearCookieOptions() {
+export function getClearCookieOptions(req?: Request) {
+  const isHttps =
+    env.isProduction ||
+    env.CLIENT_URL.startsWith('https://') ||
+    Boolean(req?.secure) ||
+    req?.headers['x-forwarded-proto'] === 'https';
+
   return {
     httpOnly: true,
-    secure: env.isProduction,
-    sameSite: (env.isProduction ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
     path: '/',
   };
 }
@@ -82,7 +94,7 @@ export async function requireAuth(
 
     const session = result.rows[0];
     if (!session) {
-      res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions());
+      res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions(req));
       res.status(401).json({ error: 'Invalid or expired session' });
       return;
     }
@@ -91,7 +103,7 @@ export async function requireAuth(
       await pool
         .query('DELETE FROM sessions WHERE id = $1', [session.session_id])
         .catch(() => undefined);
-      res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions());
+      res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions(req));
       res.status(401).json({ error: 'Session expired' });
       return;
     }

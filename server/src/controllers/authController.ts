@@ -107,7 +107,7 @@ export async function register(
       return createdUser;
     });
 
-    res.cookie(SESSION_COOKIE_NAME, rawSessionToken, getSessionCookieOptions());
+    res.cookie(SESSION_COOKIE_NAME, rawSessionToken, getSessionCookieOptions(req));
     res.status(201).json({
       user: mapUserDto(user),
       csrfToken,
@@ -190,7 +190,7 @@ export async function login(
       );
     });
 
-    res.cookie(SESSION_COOKIE_NAME, rawSessionToken, getSessionCookieOptions());
+    res.cookie(SESSION_COOKIE_NAME, rawSessionToken, getSessionCookieOptions(req));
     res.status(200).json({
       user: mapUserDto(userRecord),
       csrfToken,
@@ -224,7 +224,7 @@ export async function logout(
       );
     });
 
-    res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions());
+    res.clearCookie(SESSION_COOKIE_NAME, getClearCookieOptions(req));
     res.status(200).json({ message: 'Logged out successfully' });
   } catch (err) {
     next(err);
