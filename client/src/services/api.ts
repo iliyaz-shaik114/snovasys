@@ -11,7 +11,15 @@ export function getCsrfToken(): string | null {
   return inMemoryCsrfToken;
 }
 
-const baseURL = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+// On Vercel deployments, always route /api/* through the same-origin proxy in vercel.json
+// so HttpOnly session cookies are first-party and never blocked in Incognito/private mode.
+const isVercelHost =
+  typeof window !== 'undefined' &&
+  window.location.hostname.endsWith('.vercel.app');
+
+const baseURL = isVercelHost
+  ? ''
+  : (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
 export const api = axios.create({
   baseURL,
