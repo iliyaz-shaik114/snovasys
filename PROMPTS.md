@@ -1,83 +1,72 @@
 # PROMPTS.md — TrustVault AI-Assisted Development Log
 
-This document tracks the actual AI-assisted development workflow used to build **TrustVault**, including prompts, generated architecture/code, security mistakes caught during review, manual fixes, and test verification outcomes.
+This document records the actual AI-assisted engineering workflow used to build **TrustVault** across development and deployment, including dated entries, what was requested, what the AI generated, security or implementation mistakes found, what was changed instead, and links to the corresponding commits.
 
 ---
 
-## Phase 0: Environment Inspection & Architecture Design
-
-### Prompt Used
-Initial full-stack project specification for **TrustVault** (React + Vite + Tailwind CSS + Express + Prisma + Neon PostgreSQL + private storage + G1–G5 security guarantees).
-
-### What Was Generated
-- Inspected the workspace (`Snovasys`) and confirmed it started empty, with Node.js and Git missing from the local environment.
-- Designed a monorepo architecture (`client/`, `server/`, `storage/`) featuring:
-  - Server-side PostgreSQL sessions (`sessions` table storing `SHA-256` token hashes) delivered via `HttpOnly`, `SameSite`, `Secure` cookies — avoiding `localStorage` or stateless JWT permission claims.
-  - Double-submit/synchronizer CSRF protection for state-changing requests.
-  - Private local storage adapter (`LocalPrivateStorage`) with unpredictable `storage_key`s and no static exposure, plus pluggable S3/Cloudinary interface.
-  - Centralized `authorizeDocumentAccess(userId, documentId, action)` middleware querying PostgreSQL on every request.
-  - Immediate revocation via `revoked_at` timestamp in `document_permissions`.
-  - Append-only, hash-chained `audit_logs` protected by PostgreSQL triggers (`BEFORE UPDATE OR DELETE`).
-
-### Initial Security Considerations & Pitfalls Avoided Early
-1. **Avoiding JWT Permission Claims**: Storing document permissions or roles inside a stateless JWT makes immediate revocation impossible until token expiry. Chosen design: store only a random session token in an `HttpOnly` cookie and resolve user + role + document permissions directly from PostgreSQL on every request.
-2. **Avoiding Public/Signed Storage URLs for Protected Downloads**: Pre-signed object URLs remain valid until expiry even after a share is revoked. Chosen design: stream files exclusively through authenticated Express routes (`/api/documents/:id/view` and `/api/documents/:id/download`) after fresh DB authorization.
-3. **Database-Level Audit Immutability**: Application-level omission of `UPDATE`/`DELETE` endpoints is not enough if code paths accidentally mutate logs. Added explicit PostgreSQL `BEFORE UPDATE OR DELETE` trigger design to enforce append-only behavior at the DB engine level.
-
-### Status
-- Root workspace scaffolding (`.gitignore`, `.env.example`, `.env`, `package.json`, `storage/.gitkeep`) created.
-- Installing Node.js LTS and Git before Phase 1 package installation and Neon database migration.
+## Entry 1 — 2026-12-04: Database Schema, Audit Trail Immutability & SQL Pivot (Auth / Audit Trail)
+- **Commit**: [`86dafaf`](https://github.com/iliyaz-shaik114/snovasys/commit/86dafaf) (`day1`, merged via PR #1)
+- **What was asked**: Set up the PostgreSQL database schema for users, documents, permissions, sessions, and tamper-evident hash-chained audit logs, plus Argon2id authentication and CSRF protection.
+- **What the AI produced**: Generated a Prisma ORM setup (`schema.prisma`, `@prisma/client`) and designed `audit_logs` with UUID primary keys and `timestamp` ordering.
+- **What was wrong with it**:
+  1. Prisma abstracted away native PostgreSQL features needed for strict security invariants (partial unique indexes `WHERE revoked_at IS NULL`, transaction advisory locks, and DB-engine triggers) and added unnecessary engine overhead.
+  2. Ordering `audit_logs` by UUID + millisecond `timestamp` cannot deterministically break ties when two events occur within the same millisecond, which would cause false hash-chain verification failures.
+- **What I did instead**:
+  1. Rejected Prisma (`"Dont use prisma just use normal"`) and replaced it with native `node-postgres` (`pg` pool + explicit `BEGIN`/`COMMIT`/`ROLLBACK` transactions) and a raw SQL migration runner (`server/db/migrate.js` + `server/db/migrations/001_init.sql`).
+  2. Added `sequence INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE` on `audit_logs`, `SELECT pg_advisory_xact_lock(987654321)` inside `auditService.ts` to serialize hash-chain appends, a partial unique index `uq_active_document_permission` on `document_permissions (document_id, user_id) WHERE revoked_at IS NULL`, and PostgreSQL `BEFORE UPDATE OR DELETE OR TRUNCATE` triggers (`prevent_audit_log_mutation()`).
 
 ---
 
-## Phases 1–5: Core Architecture Pivot, Backend Security, and 12-Page Frontend
-
-### Key Pivot (User Requirement)
-- User explicitly requested: *"Dont use prisma just use normal"*.
-- Replaced Prisma ORM with native `node-postgres` (`pg` pool + `withTransaction` helper), parameterized SQL queries (`$1, $2, ...`), and a raw SQL migration runner (`server/db/migrate.js`) executing `server/db/migrations/001_init.sql`.
-- Upgraded `multer` from `1.4.5-lts.2` to `2.0.0` after `npm install` flagged known 1.x vulnerabilities.
-
-### What Was Implemented
-1. **Database & Migrations (`server/db/migrations/001_init.sql`, `server/db/migrate.js`, `server/db/seed.js`)**:
-   - Normalized tables: `users`, `documents`, `document_permissions`, `audit_logs`, `sessions`, `schema_migrations`.
-   - Enforced partial unique index `uq_active_document_permission` on `document_permissions (document_id, user_id) WHERE revoked_at IS NULL` so revoked records are retained historically while guaranteeing at most one active permission per user/document.
-   - Added PostgreSQL triggers (`trg_audit_logs_no_update`, `trg_audit_logs_no_delete`, `trg_audit_logs_no_truncate`) preventing any mutation of `audit_logs`.
-2. **Authentication & CSRF (`server/src/controllers/authController.ts`, `server/src/middleware/authMiddleware.ts`)**:
-   - Argon2id password hashing, `HttpOnly` + `SameSite` + `Secure` (prod) cookies, HMAC-SHA256 hashed server sessions, session fixation prevention (prior cookie sessions destroyed on login/register), and timing-safe `X-CSRF-Token` verification.
-3. **Private Storage & File Validation (`server/src/services/storageService.ts`, `server/src/utils/fileValidation.ts`)**:
-   - Pluggable `LocalPrivateStorage` and `S3PrivateStorage`, 64-char hex `storage_key`s, magic-byte inspection via `file-type`, filename sanitization, and rejection of executables/spoofed MIME types.
-4. **Centralized Authorization & Immediate Revocation (`server/src/middleware/authorizationMiddleware.ts`, `server/src/controllers/shareController.ts`, `server/src/controllers/documentController.ts`)**:
-   - Implemented `authorizeDocumentAccess(userId, documentId, action)` querying PostgreSQL directly on every request.
-   - Row-locked share/revoke transactions (`SELECT ... FOR UPDATE`) to prevent race conditions under concurrent requests.
-   - Authenticated streaming proxy (`/view` inline, `/download` attachment) with `nosniff`, `no-store`, and `sandbox` CSP headers.
-5. **Tamper-Evident Audit Logging (`server/src/services/auditService.ts`, `server/src/utils/auditCanonical.ts`)**:
-   - Serialized hash-chain appends using `pg_advisory_xact_lock(987654321)` to prevent concurrent chain forks, plus `verifyAuditChain()`.
-6. **Frontend (`client/src/`)**:
-   - Built all 12 pages (`LandingPage`, `SignUpPage`, `LoginPage`, `DashboardPage`, `MyDocumentsPage`, `SharedWithMePage`, `UploadDocumentPage`, `DocumentDetailsPage`, `ManageSharingPage`, `AuditLogsPage`, `ProfilePage`, `AdminDashboardPage`) connected to real REST endpoints, holding CSRF tokens only in memory (`client/src/services/api.ts`).
-
-### Mistakes / Issues Caught & Fixed During Build
-1. **Rate Limiter Interference in Multi-User Tests**: Using `express-rate-limit` on `/api/auth/*` with default shared `127.0.0.1` across all test files would trip the auth rate limiter during normal G1–G5 suites. Fixed test harness (`server/tests/helpers/testClient.ts`) to assign distinct `X-Forwarded-For` synthetic client IPs per suite while keeping real rate limiting active and dedicating an isolated IP for the brute-force `HTTP 429` test.
-2. **Audit Chain Ordering Tie-Breaking**: UUID primary keys and millisecond timestamps cannot deterministically order simultaneous audit events. Added `sequence INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE` on `audit_logs` and advisory transaction locking.
-3. **OneDrive File Locking & Multer 1.x Deprecation**: Initial `npm install` hit an `ENOTEMPTY` lock and warned on `multer@1.x`; cleaned partial `node_modules` and upgraded to `multer@^2.0.0`.
+## Entry 2 — 2026-12-06: Centralized Document Authorization & Private Storage (Access Control)
+- **Commit**: [`dad7b97`](https://github.com/iliyaz-shaik114/snovasys/commit/dad7b97) (`day2`, merged via PR #2)
+- **What was asked**: Implement private document uploads, storage, metadata, viewing, downloading, and centralized authorization (`authorizeDocumentAccess`) enforcing immediate revocation and `VIEW` vs `DOWNLOAD` separation.
+- **What the AI produced**: Initial scaffolding used `multer@1.4.5-lts.2` (which triggered vulnerability deprecation warnings during `npm install`), and needed strict enforcement so uploaded documents could never be served statically or via pre-signed URLs.
+- **What was wrong with it**:
+  1. Pre-signed cloud URLs or JWT permission claims cannot be revoked immediately once issued, violating Guarantee G2.
+  2. Relying on client-supplied `mimetype` or `originalname` allows MIME spoofing and path-traversal attacks, and `multer@1.x` has known security advisories.
+- **What I did instead**:
+  1. Upgraded `multer` to `^2.0.0` in `server/package.json`.
+  2. Enforced `authorizeDocumentAccess(userId, documentId, action)` against live PostgreSQL rows on every single request (zero caching, zero JWT permission claims), streaming files exclusively through Express `/view` (`inline`) and `/download` (`attachment`) with `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Content-Security-Policy: default-src 'none'; sandbox`.
+  3. Added magic-byte signature validation (`file-type`) in `server/src/utils/fileValidation.ts` and random 64-char hex `storage_key`s in `server/src/services/storageService.ts`.
 
 ---
 
-## Phases 6–7: Security Verification, Deployment Readiness & 5-Day Git Workflow
+## Entry 3 — 2026-12-07: Concurrent Share/Revoke Race Conditions & Admin Auditing (Authorisation / Audit Trail)
+- **Commit**: [`bbcf96b`](https://github.com/iliyaz-shaik114/snovasys/commit/bbcf96b) (`day3`, merged via PR #3)
+- **What was asked**: Implement collaborator sharing, immediate revocation, audit log listing/verification, and admin console APIs.
+- **What the AI produced**: Initial share/revoke logic checked existing permissions and updated/inserted rows without locking the parent document row, and admin document access needed explicit separate audit logging.
+- **What was wrong with it**: Under concurrent share/revoke requests for the same `(document_id, user_id)`, two transactions could race, causing unique-index failures or inconsistent permission/audit ordering. Also, admin overrides on non-owned documents must leave an explicit audit trail.
+- **What I did instead**: Added `SELECT id FROM documents WHERE id = $1 FOR UPDATE` inside `shareDocument` and `revokeDocumentShare` transactions in `server/src/controllers/shareController.ts`, ensured `ADMIN_ACCESS` events are recorded alongside document actions when `isAdminOverride` is true, and scoped `GET /api/audit` so regular users only see records for their own documents or actions.
 
-### Test Verification Results
-- `npm run test:security` executed against Neon PostgreSQL (`6/6` test files, `13/13` tests passed):
-  - `g1_unauthorized_access.test.ts` (`1/1` passed): Unauthenticated and unauthorized User B blocked across all endpoints (`401`/`403`/`404`).
-  - `g2_immediate_revocation.test.ts` (`2/2` passed): Immediate revocation blocks view/download/metadata/old URLs; concurrent share grants serialized safely without duplicate active permissions.
-  - `g3_permission_enforcement.test.ts` (`1/1` passed): `VIEW` previews inline and blocks download (`403`); `DOWNLOAD` permits download; self-elevation refused (`403`).
-  - `g4_owner_only_management.test.ts` (`1/1` passed): Non-owner collaborators refused on share, revoke, and delete (`403`).
-  - `g5_audit_integrity.test.ts` (`1/1` passed): Security events and access denials logged; SQL `UPDATE`/`DELETE` rejected by PostgreSQL triggers; hash-chain verification passes on intact logs and detects tampering.
-  - `attack_vectors.test.ts` (`7/7` passed): CSRF token checks, mass-assignment role escalation prevention, SQL injection rejection, executable/MIME-spoofed/path-traversal upload blocking, sandbox CSP + `nosniff` XSS defense, expired/logged-out session rejection, and brute-force login rate-limiting (`429`).
+---
 
-### Issues Found & Fixed During Test Run
-1. **Remote Neon Test Timeout**: Sequential multi-request integration tests exceeded the initial `30000ms` Vitest timeout due to cross-region TLS latency to Neon (`us-east-2`). Updated `server/vitest.config.ts` (`testTimeout: 120000`) and batched the brute-force login requests cleanly.
-2. **Express v5 `clearCookie` Warning**: Removed `maxAge` from `clearCookie` calls via `getClearCookieOptions()` in `server/src/middleware/authMiddleware.ts` and `server/src/controllers/authController.ts`.
-3. **Production Deployment Hardening**:
-   - Normalized trailing slashes on `CLIENT_URL` in `server/src/app.ts` CORS configuration.
-   - Added `STORAGE_ENDPOINT` support in `server/src/services/storageService.ts` for S3-compatible object stores (AWS S3, Cloudflare R2, etc.).
-   - Upgraded frontend document download buttons (`DocumentDetailsPage.tsx`, `SharedWithMePage.tsx`) to use authenticated `fetch(..., { credentials: 'include' })` blob streaming with inline error handling.
-   - Added `client/vercel.json`, `client/.env.example`, `render.yaml`, and `railway.json`.
+## Entry 4 — 2026-12-08: Authenticated Download Streaming & In-Memory CSRF UI (Access Control)
+- **Commit**: [`7c48f36`](https://github.com/iliyaz-shaik114/snovasys/commit/7c48f36) (`day4`, merged via PR #4)
+- **What was asked**: Build the 12-page React + Vite + Tailwind CSS frontend connected to all real backend endpoints.
+- **What the AI produced**: Initial download buttons in `DocumentDetailsPage.tsx` and `SharedWithMePage.tsx` used plain `<a href="/api/documents/:id/download">` links.
+- **What was wrong with it**: Plain anchor navigation fails to surface structured `403` error messages cleanly inside the React UI when a user is `VIEW`-only or recently revoked (instead navigating the browser tab to raw JSON error text), and cross-origin anchor requests can behave inconsistently across browsers.
+- **What I did instead**: Replaced the download links with authenticated `fetch(url, { credentials: 'include' })` blob downloads with inline error handling, while keeping `csrfToken` strictly in JS module memory (`client/src/services/api.ts`) and session IDs strictly in `HttpOnly` cookies (never `localStorage`).
+
+---
+
+## Entry 5 — 2026-12-09: G1–G5 Security Test Suite, Rate-Limiter Isolation & Neon Timeouts
+- **Commit**: [`bd39d62`](https://github.com/iliyaz-shaik114/snovasys/commit/bd39d62) (`day5`, merged via PR #5)
+- **What was asked**: Implement and run automated G1–G5, attack-vector, unit, and E2E security tests against real Neon PostgreSQL.
+- **What the AI produced**: Initial Vitest configuration used a `30000ms` timeout, sequential brute-force login loops, shared `127.0.0.1` IPs across test files, and `res.clearCookie` calls passing `maxAge`.
+- **What was wrong with it**:
+  1. Multi-step tests exceeded 30s against remote Neon PostgreSQL TLS latency (`us-east-2`) and hit `afterAll` `pool.end()` race errors.
+  2. Shared `127.0.0.1` triggered `express-rate-limit` in unrelated test suites, and Express v5 logged deprecation warnings for `maxAge` in `clearCookie`.
+- **What I did instead**: Raised `testTimeout` to `120000` in `server/vitest.config.ts`, batched the brute-force `429` test, assigned distinct synthetic `X-Forwarded-For` client IPs per test file in `server/tests/helpers/testClient.ts`, and added `getClearCookieOptions()` without `maxAge`. All `6/6` security suites (`13/13` tests) and `3/3` unit tests passed.
+
+---
+
+## Entry 6 — 2026-12-12: Production Deployment Fixes & Cross-Origin HTTPS Cookie `401` (Authorisation / Sessions)
+- **Commits**: [`6ce1113`](https://github.com/iliyaz-shaik114/snovasys/commit/6ce1113), [`cf7d292`](https://github.com/iliyaz-shaik114/snovasys/commit/cf7d292), [`6641414`](https://github.com/iliyaz-shaik114/snovasys/commit/6641414) (`main`)
+- **What was asked**: Deploy backend to Render and frontend to Vercel and verify authentication end-to-end.
+- **What the AI produced**:
+  1. `client/package.json` omitted `vite` from `devDependencies` and `client/vercel.json` lacked `framework: "vite"`, causing Vercel to fail with `No entrypoint found`.
+  2. `render.yaml` omitted `--include=dev`, risking skipped `tsc` builds when `NODE_ENV=production`.
+  3. `authMiddleware.ts` only set `Secure; SameSite=None` when `NODE_ENV === 'production'`. When Render ran without `NODE_ENV=production`, `/api/auth/login` returned `200` with `SameSite=Lax`, browsers dropped the cookie cross-origin, and `/api/documents/dashboard` returned `401 Unauthorized`.
+- **What I did instead**:
+  1. Declared `"vite": "^7.3.8"` in `client/package.json`, set `"framework": "vite"` + added a `/api/:path*` → Render rewrite proxy in `client/vercel.json`, and added `--include=dev` in `render.yaml` and `railway.json`.
+  2. Updated `getSessionCookieOptions(req)` and `getClearCookieOptions(req)` in `server/src/middleware/authMiddleware.ts` to inspect `x-forwarded-proto === 'https'` and `CLIENT_URL` so HTTPS requests always enforce `Secure; SameSite=None`.
